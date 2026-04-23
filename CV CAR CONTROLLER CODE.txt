@@ -1,0 +1,574 @@
+import math
+from dataclasses import dataclass
+
+import cv2
+import mediapipe as mp
+import numpy as np
+
+
+WINDOW_NAME = "Hand Drive Plain"
+FRAME_WIDTH = 1280
+FRAME_HEIGHT = 720
+ROAD_HORIZON_Y = 120
+ROAD_NEAR_Y = 430
+ROAD_TOP_HALF_WIDTH = 76
+ROAD_BOTTOM_HALF_WIDTH = 430
+ROAD_CENTER_X = FRAME_WIDTH // 2
+DASHBOARD_TOP_Y = 430
+STEERING_CENTER = (520, 575)
+STEERING_RADIUS = 122
+STEERING_SMOOTHING = 0.18
+MAX_STEERING_ANGLE = 40
+HAND_CONFIDENCE = 0.65
+GEAR_SPEED = {"R": 8, "N": 9, "1": 12, "2": 16, "3": 21, "4": 26, "5": 32}
+GEAR_ORDER = ["R", "N", "1", "2", "3", "4", "5"]
+GEAR_PANEL_LEFT = 980
+GEAR_PANEL_TOP = 458
+GEAR_PANEL_RIGHT = 1228
+GEAR_PANEL_BOTTOM = 688
+GEAR_PANEL_CENTER = ((GEAR_PANEL_LEFT + GEAR_PANEL_RIGHT) // 2, (GEAR_PANEL_TOP + GEAR_PANEL_BOTTOM) // 2)
+GEAR_POSITIONS = {
+    "1": (GEAR_PANEL_LEFT + 42, GEAR_PANEL_TOP + 34),
+    "2": (GEAR_PANEL_LEFT + 42, GEAR_PANEL_BOTTOM - 36),
+    "3": (GEAR_PANEL_CENTER[0], GEAR_PANEL_TOP + 34),
+    "4": (GEAR_PANEL_CENTER[0], GEAR_PANEL_BOTTOM - 36),
+    "5": (GEAR_PANEL_RIGHT - 42, GEAR_PANEL_TOP + 34),
+    "R": (GEAR_PANEL_RIGHT - 42, GEAR_PANEL_BOTTOM - 36),
+    "N": GEAR_PANEL_CENTER,
+}
+GEAR_SELECT_RADIUS = 38
+
+
+@dataclass
+class HandState:
+    label: str
+    point: tuple[int, int]
+
+
+def clamp(value: float, minimum: float, maximum: float) -> float:
+    return max(minimum, min(value, maximum))
+
+
+def lerp(start: float, end: float, amount: float) -> float:
+    return start + (end - start) * amount
+
+
+def blend_layer(base: np.ndarray, layer: np.ndarray, alpha: float) -> None:
+    mask = np.any(layer != 0, axis=2)
+    if not np.any(mask):
+        return
+    blended = cv2.addWeighted(base, 1.0 - alpha, layer, alpha, 0)
+    base[mask] = blended[mask]
+
+
+def rotated_point(center: tuple[int, int], distance: float, angle_deg: float) -> np.ndarray:
+    radians = math.radians(angle_deg)
+    return np.array(
+        [
+            center[0] + math.cos(radians) * distance,
+            center[1] + math.sin(radians) * distance,
+        ],
+        dtype=np.float32,
+    )
+
+
+def draw_spoke(
+    canvas: np.ndarray,
+    center: tuple[int, int],
+    angle_deg: float,
+    inner_radius: float,
+    outer_radius: float,
+    inner_half_width: float,
+    outer_half_width: float,
+    base_color: tuple[int, int, int],
+    accent_color: tuple[int, int, int],
+) -> None:
+    radians = math.radians(angle_deg)
+    direction = np.array([math.cos(radians), math.sin(radians)], dtype=np.float32)
+    normal = np.array([-direction[1], direction[0]], dtype=np.float32)
+    inner = np.array(center, dtype=np.float32) + direction * inner_radius
+    outer = np.array(center, dtype=np.float32) + direction * outer_radius
+
+    polygon = np.array(
+        [
+            inner + normal * inner_half_width,
+            inner - normal * inner_half_width,
+            outer - normal * outer_half_width,
+            outer + normal * outer_half_width,
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(canvas, polygon, base_color)
+
+    accent = np.array(
+        [
+            inner + normal * (inner_half_width * 0.42),
+            inner - normal * (inner_half_width * 0.42),
+            outer - normal * (outer_half_width * 0.24) - direction * 8,
+            outer + normal * (outer_half_width * 0.24) - direction * 8,
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(canvas, accent, accent_color)
+
+
+def road_progress(y: float) -> float:
+    return clamp((y - ROAD_HORIZON_Y) / max(1, ROAD_NEAR_Y - ROAD_HORIZON_Y), 0.0, 1.0)
+
+
+def road_center_at_y(y: float, steering_angle: float) -> float:
+    progress = road_progress(y)
+    return ROAD_CENTER_X + (steering_angle / MAX_STEERING_ANGLE) * 155 * (progress ** 1.65)
+
+
+def road_half_width_at_y(y: float) -> float:
+    progress = road_progress(y)
+    return lerp(ROAD_TOP_HALF_WIDTH, ROAD_BOTTOM_HALF_WIDTH, progress)
+
+
+def draw_scene(scroll_offset: int, steering_angle: float) -> np.ndarray:
+    canvas = np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
+
+    for y in range(DASHBOARD_TOP_Y):
+        blend = y / max(1, DASHBOARD_TOP_Y - 1)
+        if y < ROAD_HORIZON_Y:
+            color = (
+                int(222 - 18 * blend),
+                int(210 - 10 * blend),
+                int(150 + 48 * blend),
+            )
+        else:
+            ground_blend = (y - ROAD_HORIZON_Y) / max(1, DASHBOARD_TOP_Y - ROAD_HORIZON_Y)
+            color = (
+                int(64 - 10 * ground_blend),
+                int(122 - 26 * ground_blend),
+                int(58 - 12 * ground_blend),
+            )
+        cv2.line(canvas, (0, y), (FRAME_WIDTH, y), color, 1)
+
+    for offset, peak, tint in [
+        (-380, 48, (120, 128, 156)),
+        (-160, 24, (106, 114, 142)),
+        (90, 38, (118, 126, 152)),
+        (340, 56, (100, 108, 134)),
+    ]:
+        mountain = np.array(
+            [
+                [ROAD_CENTER_X + offset - 210, ROAD_HORIZON_Y + 42],
+                [ROAD_CENTER_X + offset, ROAD_HORIZON_Y - peak],
+                [ROAD_CENTER_X + offset + 210, ROAD_HORIZON_Y + 42],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(canvas, mountain, tint)
+
+    road_samples = []
+    for sample_y in np.linspace(ROAD_HORIZON_Y, ROAD_NEAR_Y, 34):
+        center = road_center_at_y(sample_y, steering_angle)
+        half_width = road_half_width_at_y(sample_y)
+        road_samples.append((int(sample_y), int(center), int(half_width)))
+
+    left_grass = np.array(
+        [[0, ROAD_HORIZON_Y + 18]]
+        + [[center - half_width - 28, y] for y, center, half_width in road_samples]
+        + [[0, ROAD_NEAR_Y]],
+        dtype=np.int32,
+    )
+    right_grass = np.array(
+        [[FRAME_WIDTH, ROAD_HORIZON_Y + 18]]
+        + [[center + half_width + 28, y] for y, center, half_width in road_samples]
+        + [[FRAME_WIDTH, ROAD_NEAR_Y]],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(canvas, left_grass, (64, 134, 62))
+    cv2.fillConvexPoly(canvas, right_grass, (64, 134, 62))
+
+    road_polygon = np.array(
+        [[center - half_width, y] for y, center, half_width in road_samples]
+        + [[center + half_width, y] for y, center, half_width in reversed(road_samples)],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(canvas, road_polygon, (60, 60, 66))
+
+    left_shoulder = np.array(
+        [[center - half_width - 24, y] for y, center, half_width in road_samples]
+        + [[center - half_width, y] for y, center, half_width in reversed(road_samples)],
+        dtype=np.int32,
+    )
+    right_shoulder = np.array(
+        [[center + half_width, y] for y, center, half_width in road_samples]
+        + [[center + half_width + 24, y] for y, center, half_width in reversed(road_samples)],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(canvas, left_shoulder, (236, 236, 238))
+    cv2.fillConvexPoly(canvas, right_shoulder, (236, 236, 238))
+
+    for stripe_index in range(14):
+        phase = ((stripe_index * 130 + scroll_offset * 8) % 1800) / 1800.0
+        progress_far = phase ** 1.06
+        progress_near = clamp(progress_far + 0.075, 0.0, 1.0)
+        top_y = int(lerp(ROAD_HORIZON_Y + 16, ROAD_NEAR_Y, progress_far))
+        bottom_y = int(lerp(ROAD_HORIZON_Y + 16, ROAD_NEAR_Y, progress_near))
+        center_top = int(road_center_at_y(top_y, steering_angle))
+        center_bottom = int(road_center_at_y(bottom_y, steering_angle))
+        half_top = max(3, int(lerp(3, 8, progress_far)))
+        half_bottom = max(5, int(lerp(6, 18, progress_near)))
+        stripe = np.array(
+            [
+                [center_top - half_top, top_y],
+                [center_top + half_top, top_y],
+                [center_bottom + half_bottom, bottom_y],
+                [center_bottom - half_bottom, bottom_y],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(canvas, stripe, (70, 212, 246))
+
+    left_edge = np.array([[center - half_width, y] for y, center, half_width in road_samples], dtype=np.int32)
+    right_edge = np.array([[center + half_width, y] for y, center, half_width in road_samples], dtype=np.int32)
+    cv2.polylines(canvas, [left_edge], False, (248, 248, 248), 3)
+    cv2.polylines(canvas, [right_edge], False, (248, 248, 248), 3)
+
+    for side in (-1, 1):
+        for index in range(8):
+            phase = ((index * 165 + scroll_offset * 6) % 1600) / 1600.0
+            progress = phase ** 1.1
+            y = int(lerp(ROAD_HORIZON_Y + 16, ROAD_NEAR_Y - 8, progress))
+            center = road_center_at_y(y, steering_angle)
+            half_width = road_half_width_at_y(y)
+            x = int(center + side * (half_width + lerp(34, 88, progress)))
+            height = int(lerp(8, 40, progress))
+            post_width = max(2, int(lerp(2, 5, progress)))
+            rail = int(lerp(14, 48, progress))
+            cv2.rectangle(canvas, (x - post_width, y - height), (x + post_width, y + 2), (224, 224, 226), -1)
+            cv2.line(canvas, (x, y - 4), (x + side * rail, y - 2), (210, 210, 212), 2)
+            cv2.line(canvas, (x, y + 6), (x + side * rail, y + 8), (188, 188, 190), 2)
+
+    dashboard = np.array(
+        [
+            [0, FRAME_HEIGHT],
+            [FRAME_WIDTH, FRAME_HEIGHT],
+            [FRAME_WIDTH, DASHBOARD_TOP_Y + 150],
+            [ROAD_CENTER_X + 260, DASHBOARD_TOP_Y + 52],
+            [ROAD_CENTER_X - 260, DASHBOARD_TOP_Y + 52],
+            [0, DASHBOARD_TOP_Y + 150],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(canvas, dashboard, (28, 30, 34))
+
+    dash_trim = np.array(
+        [
+            [180, FRAME_HEIGHT],
+            [FRAME_WIDTH - 180, FRAME_HEIGHT],
+            [FRAME_WIDTH - 230, DASHBOARD_TOP_Y + 136],
+            [230, DASHBOARD_TOP_Y + 136],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(canvas, dash_trim, (42, 44, 50))
+
+    cluster_shadow = np.zeros_like(canvas)
+    cv2.ellipse(cluster_shadow, (ROAD_CENTER_X, DASHBOARD_TOP_Y + 120), (172, 70), 0, 180, 360, (8, 8, 10), -1)
+    blend_layer(canvas, cluster_shadow, 0.55)
+    cv2.ellipse(canvas, (ROAD_CENTER_X, DASHBOARD_TOP_Y + 114), (156, 60), 0, 180, 360, (22, 22, 24), -1)
+    cv2.ellipse(canvas, (ROAD_CENTER_X, DASHBOARD_TOP_Y + 122), (130, 42), 0, 180, 360, (60, 62, 68), 2)
+
+    for dial_center in ((ROAD_CENTER_X - 74, DASHBOARD_TOP_Y + 126), (ROAD_CENTER_X + 74, DASHBOARD_TOP_Y + 126)):
+        cv2.circle(canvas, dial_center, 36, (16, 16, 18), -1)
+        cv2.circle(canvas, dial_center, 30, (34, 34, 38), -1)
+        cv2.circle(canvas, dial_center, 28, (72, 74, 80), 1)
+        for tick in range(6):
+            tick_angle = -120 + tick * 48
+            inner = tuple(rotated_point(dial_center, 18, tick_angle).astype(np.int32))
+            outer = tuple(rotated_point(dial_center, 26, tick_angle).astype(np.int32))
+            cv2.line(canvas, inner, outer, (214, 214, 218), 2)
+
+    cv2.rectangle(canvas, (900, 434), (1245, 705), (36, 38, 42), -1)
+    cv2.rectangle(canvas, (918, 446), (1226, 690), (58, 60, 66), -1)
+    cv2.line(canvas, (918, 446), (1226, 446), (106, 108, 114), 2)
+    return canvas
+
+
+def draw_steering_overlay(
+    canvas: np.ndarray,
+    steering_angle: float,
+    hand_points: list[tuple[int, int]],
+    detected_both_hands: bool,
+    gear_mode_active: bool,
+) -> None:
+    layer = np.zeros_like(canvas)
+
+    shadow_center = (STEERING_CENTER[0] + 8, STEERING_CENTER[1] + 10)
+    cv2.circle(layer, shadow_center, STEERING_RADIUS + 16, (5, 5, 7), 28)
+    cv2.circle(layer, STEERING_CENTER, STEERING_RADIUS + 14, (22, 22, 26), 26)
+    cv2.circle(layer, STEERING_CENTER, STEERING_RADIUS + 4, (88, 90, 96), 5)
+    cv2.circle(layer, STEERING_CENTER, STEERING_RADIUS - 10, (18, 18, 20), 28)
+    cv2.circle(layer, STEERING_CENTER, STEERING_RADIUS - 22, (46, 46, 52), 5)
+
+    cv2.ellipse(layer, STEERING_CENTER, (STEERING_RADIUS + 4, STEERING_RADIUS + 4), -steering_angle * 0.1, 28, 152, (28, 28, 30), 22)
+    cv2.ellipse(layer, STEERING_CENTER, (STEERING_RADIUS + 4, STEERING_RADIUS + 4), -steering_angle * 0.1, 208, 332, (28, 28, 30), 22)
+    cv2.ellipse(layer, STEERING_CENTER, (STEERING_RADIUS - 3, STEERING_RADIUS - 3), -steering_angle * 0.1, 38, 142, (124, 126, 132), 3)
+    cv2.ellipse(layer, STEERING_CENTER, (STEERING_RADIUS - 3, STEERING_RADIUS - 3), -steering_angle * 0.1, 218, 322, (124, 126, 132), 3)
+
+    for spoke_angle in (-92, 36, 144):
+        draw_spoke(layer, STEERING_CENTER, spoke_angle + steering_angle, 34, 114, 19, 10, (52, 54, 60), (182, 186, 192))
+
+    marker_inner = tuple(rotated_point(STEERING_CENTER, STEERING_RADIUS - 34, -90 + steering_angle).astype(np.int32))
+    marker_outer = tuple(rotated_point(STEERING_CENTER, STEERING_RADIUS - 6, -90 + steering_angle).astype(np.int32))
+    cv2.line(layer, marker_inner, marker_outer, (56, 78, 235), 8)
+    cv2.ellipse(layer, STEERING_CENTER, (STEERING_RADIUS + 1, STEERING_RADIUS + 1), -steering_angle * 0.1, 208, 328, (190, 170, 54), 8)
+    blend_layer(canvas, layer, 0.82)
+
+    for spoke_angle in (-92, 36, 144):
+        draw_spoke(canvas, STEERING_CENTER, spoke_angle + steering_angle, 36, 110, 18, 10, (48, 50, 56), (184, 188, 194))
+    cv2.circle(canvas, STEERING_CENTER, 58, (22, 22, 26), -1)
+    cv2.circle(canvas, STEERING_CENTER, 47, (96, 100, 108), -1)
+    cv2.circle(canvas, STEERING_CENTER, 28, (32, 32, 38), -1)
+    for bolt_angle in (45, 135, 225, 315):
+        bolt = tuple(rotated_point(STEERING_CENTER, 35, bolt_angle).astype(np.int32))
+        cv2.circle(canvas, bolt, 4, (198, 200, 206), -1)
+    cv2.circle(canvas, (STEERING_CENTER[0] - 12, STEERING_CENTER[1] - 14), 10, (228, 230, 234), -1)
+    cv2.circle(canvas, (STEERING_CENTER[0] - 12, STEERING_CENTER[1] - 14), 6, (248, 248, 250), -1)
+
+    if gear_mode_active:
+        status = "Right hand on shifter"
+        status_color = (96, 224, 255)
+    else:
+        status = "Two hands steer" if detected_both_hands else "Show both hands"
+        status_color = (110, 255, 126) if detected_both_hands else (70, 196, 255)
+
+    cv2.putText(canvas, status, (40, 650), cv2.FONT_HERSHEY_DUPLEX, 0.78, status_color, 2, cv2.LINE_AA)
+    cv2.putText(canvas, f"Wheel {int(steering_angle):+d} deg", (40, 690), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (244, 244, 244), 2, cv2.LINE_AA)
+
+    for point in hand_points:
+        cv2.circle(canvas, point, 10, (0, 236, 255), -1)
+        cv2.circle(canvas, point, 16, (255, 255, 255), 2)
+
+
+def draw_gear_overlay(
+    canvas: np.ndarray,
+    current_gear: str,
+    hovered_gear: str | None,
+    gear_mode_active: bool,
+    right_hand_point: tuple[int, int] | None,
+    shift_message: str,
+) -> None:
+    layer = np.zeros_like(canvas)
+
+    cv2.rectangle(layer, (GEAR_PANEL_LEFT - 12, GEAR_PANEL_TOP - 8), (GEAR_PANEL_RIGHT + 20, GEAR_PANEL_BOTTOM + 24), (10, 10, 12), -1)
+    cv2.rectangle(layer, (GEAR_PANEL_LEFT, GEAR_PANEL_TOP), (GEAR_PANEL_RIGHT, GEAR_PANEL_BOTTOM), (36, 36, 40), -1)
+
+    panel_height = GEAR_PANEL_BOTTOM - GEAR_PANEL_TOP
+    for strip in range(14):
+        y0 = GEAR_PANEL_TOP + strip * panel_height // 14
+        y1 = min(GEAR_PANEL_BOTTOM, y0 + 14)
+        shine = 82 + strip * 4
+        cv2.rectangle(layer, (GEAR_PANEL_LEFT, y0), (GEAR_PANEL_RIGHT, y1), (shine, shine, shine + 4), -1)
+
+    cv2.rectangle(layer, (GEAR_PANEL_LEFT + 16, GEAR_PANEL_TOP + 16), (GEAR_PANEL_RIGHT - 16, GEAR_PANEL_BOTTOM - 16), (38, 38, 42), -1)
+    cv2.rectangle(layer, (GEAR_PANEL_LEFT, GEAR_PANEL_TOP), (GEAR_PANEL_RIGHT, GEAR_PANEL_BOTTOM), (214, 214, 220), 2)
+
+    gate_lines = [
+        ((GEAR_PANEL_LEFT + 42, GEAR_PANEL_TOP + 26), (GEAR_PANEL_LEFT + 42, GEAR_PANEL_BOTTOM - 26)),
+        ((GEAR_PANEL_CENTER[0], GEAR_PANEL_TOP + 26), (GEAR_PANEL_CENTER[0], GEAR_PANEL_BOTTOM - 26)),
+        ((GEAR_PANEL_RIGHT - 42, GEAR_PANEL_TOP + 26), (GEAR_PANEL_RIGHT - 42, GEAR_PANEL_BOTTOM - 26)),
+        ((GEAR_PANEL_LEFT + 42, GEAR_PANEL_TOP + 34), (GEAR_PANEL_RIGHT - 42, GEAR_PANEL_TOP + 34)),
+        ((GEAR_PANEL_LEFT + 42, GEAR_PANEL_BOTTOM - 36), (GEAR_PANEL_RIGHT - 42, GEAR_PANEL_BOTTOM - 36)),
+    ]
+    for start, end in gate_lines:
+        cv2.line(layer, start, end, (14, 14, 16), 10)
+        cv2.line(layer, (start[0] - 1, start[1] - 1), (end[0] - 1, end[1] - 1), (178, 178, 184), 2)
+
+    knob_center = GEAR_POSITIONS[current_gear]
+    lever_base = (GEAR_PANEL_CENTER[0], GEAR_PANEL_BOTTOM + 36)
+    boot = np.array(
+        [
+            [lever_base[0] - 40, lever_base[1]],
+            [lever_base[0] + 40, lever_base[1]],
+            [knob_center[0] + 18, knob_center[1] + 22],
+            [knob_center[0] - 18, knob_center[1] + 22],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(layer, boot, (26, 26, 30))
+    cv2.line(layer, (lever_base[0] + 4, lever_base[1] + 4), (knob_center[0] + 4, knob_center[1] + 4), (14, 14, 16), 10)
+    cv2.line(layer, lever_base, knob_center, (176, 178, 184), 8)
+    cv2.line(layer, lever_base, knob_center, (238, 238, 242), 2)
+
+    knob_shadow = (knob_center[0] + 7, knob_center[1] + 7)
+    cv2.circle(layer, knob_shadow, 29, (14, 14, 16), -1)
+    cv2.circle(layer, knob_center, 28, (58, 58, 62), -1)
+    cv2.circle(layer, (knob_center[0] - 4, knob_center[1] - 4), 22, (202, 204, 210), -1)
+    cv2.circle(layer, (knob_center[0] - 10, knob_center[1] - 10), 8, (246, 246, 248), -1)
+
+    for gear_name, gear_point in GEAR_POSITIONS.items():
+        is_current = gear_name == current_gear
+        is_hovered = gear_name == hovered_gear
+        outline = (98, 228, 255) if is_hovered and not is_current else (138, 138, 144)
+        cv2.circle(layer, gear_point, 9, outline, 2)
+        if not is_current:
+            cv2.putText(layer, gear_name, (gear_point[0] - 10, gear_point[1] + 8), cv2.FONT_HERSHEY_DUPLEX, 0.6, (238, 238, 240), 1, cv2.LINE_AA)
+
+    blend_layer(canvas, layer, 0.74)
+
+    cv2.putText(canvas, "Manual Shifter", (960, 440), cv2.FONT_HERSHEY_DUPLEX, 0.68, (244, 244, 244), 2, cv2.LINE_AA)
+    mode_text = "Right hand over shifter" if gear_mode_active else "Move right hand to shifter"
+    cv2.putText(canvas, mode_text, (870, 705), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (230, 230, 230), 2, cv2.LINE_AA)
+    cv2.putText(canvas, shift_message, (770, 670), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 221, 124), 2, cv2.LINE_AA)
+
+    if right_hand_point:
+        cv2.circle(canvas, right_hand_point, 14, (84, 255, 182), 2)
+
+
+def extract_hands(results, frame_shape: tuple[int, int, int]) -> list[HandState]:
+    if not results.multi_hand_landmarks or not results.multi_handedness:
+        return []
+
+    frame_h, frame_w = frame_shape[:2]
+    hands = []
+    for landmarks, handedness in zip(results.multi_hand_landmarks, results.multi_handedness):
+        wrist = landmarks.landmark[0]
+        middle_knuckle = landmarks.landmark[9]
+        center_x = int((wrist.x + middle_knuckle.x) * 0.5 * frame_w)
+        center_y = int((wrist.y + middle_knuckle.y) * 0.5 * frame_h)
+        hands.append(HandState(handedness.classification[0].label.lower(), (center_x, center_y)))
+
+    hands.sort(key=lambda item: item.point[0])
+    return hands[:2]
+
+
+def steering_from_hands(hand_points: list[tuple[int, int]]) -> float:
+    if len(hand_points) < 2:
+        return 0.0
+    left_hand, right_hand = hand_points
+    dx = right_hand[0] - left_hand[0]
+    dy = right_hand[1] - left_hand[1]
+    if dx == 0:
+        return 0.0
+    angle = math.degrees(math.atan2(dy, dx))
+    return clamp(angle, -MAX_STEERING_ANGLE, MAX_STEERING_ANGLE)
+
+
+def point_inside_rect(point: tuple[int, int], rect: tuple[int, int, int, int]) -> bool:
+    x, y = point
+    left, top, right, bottom = rect
+    return left <= x <= right and top <= y <= bottom
+
+
+def choose_gear_slot(right_hand_point: tuple[int, int]) -> str | None:
+    selected_gear = None
+    smallest_distance = float("inf")
+    for gear_name, gear_point in GEAR_POSITIONS.items():
+        distance = math.dist(right_hand_point, gear_point)
+        if distance < smallest_distance and distance <= GEAR_SELECT_RADIUS:
+            smallest_distance = distance
+            selected_gear = gear_name
+    return selected_gear
+
+
+def is_valid_shift(current_gear: str, next_gear: str) -> bool:
+    if next_gear == current_gear:
+        return True
+    current_index = GEAR_ORDER.index(current_gear)
+    next_index = GEAR_ORDER.index(next_gear)
+    return abs(current_index - next_index) == 1
+
+
+def main() -> None:
+    mp_hands = mp.solutions.hands
+    mp_draw = mp.solutions.drawing_utils
+
+    cap = cv2.VideoCapture(0)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open webcam. Check that a camera is connected.")
+
+    hands = mp_hands.Hands(
+        model_complexity=1,
+        max_num_hands=2,
+        min_detection_confidence=HAND_CONFIDENCE,
+        min_tracking_confidence=HAND_CONFIDENCE,
+    )
+
+    steering_angle = 0.0
+    scroll_offset = 0
+    current_gear = "1"
+    shift_message = "Use gears in order"
+    gear_shift_armed = True
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            frame = cv2.flip(frame, 1)
+            frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
+            results = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            detected_hands = extract_hands(results, frame.shape)
+            hand_points = [hand.point for hand in detected_hands]
+            left_hand = next((hand.point for hand in detected_hands if hand.label == "left"), None)
+            right_hand = next((hand.point for hand in detected_hands if hand.label == "right"), None)
+            detected_both_hands = left_hand is not None and right_hand is not None
+
+            gear_rect = (GEAR_PANEL_LEFT - 28, GEAR_PANEL_TOP - 20, GEAR_PANEL_RIGHT + 24, GEAR_PANEL_BOTTOM + 28)
+            gear_mode_active = right_hand is not None and point_inside_rect(right_hand, gear_rect)
+            hovered_gear = choose_gear_slot(right_hand) if gear_mode_active and right_hand is not None else None
+
+            if gear_mode_active and right_hand is not None:
+                if hovered_gear is None:
+                    gear_shift_armed = True
+                    shift_message = "Move onto a gear slot"
+                elif gear_shift_armed:
+                    if hovered_gear == current_gear:
+                        shift_message = f"Gear {current_gear} engaged"
+                        gear_shift_armed = False
+                    elif is_valid_shift(current_gear, hovered_gear):
+                        current_gear = hovered_gear
+                        shift_message = f"Shifted to {current_gear}"
+                        gear_shift_armed = False
+                    else:
+                        shift_message = f"Invalid shift: {current_gear} to {hovered_gear}"
+                        gear_shift_armed = False
+                else:
+                    shift_message = "Release slot before next shift"
+            else:
+                gear_shift_armed = True
+                shift_message = "Sequential shifts only"
+
+            steering_hands = [left_hand, right_hand] if detected_both_hands and not gear_mode_active else []
+            target_angle = steering_from_hands(steering_hands) if len(steering_hands) == 2 else 0.0
+            steering_angle = lerp(steering_angle, target_angle, STEERING_SMOOTHING)
+
+            current_speed = GEAR_SPEED[current_gear]
+            scroll_offset += current_speed
+            game = draw_scene(scroll_offset, steering_angle)
+
+            draw_steering_overlay(game, steering_angle, hand_points, detected_both_hands, gear_mode_active)
+            draw_gear_overlay(game, current_gear, hovered_gear, gear_mode_active, right_hand, shift_message)
+
+            if results.multi_hand_landmarks:
+                for landmarks in results.multi_hand_landmarks:
+                    mp_draw.draw_landmarks(game, landmarks, mp_hands.HAND_CONNECTIONS)
+
+            cv2.putText(game, f"Gear {current_gear}", (40, 52), cv2.FONT_HERSHEY_DUPLEX, 0.92, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(game, f"Speed {current_speed}", (40, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.76, (244, 244, 244), 2, cv2.LINE_AA)
+            cv2.putText(game, "Plain road scene with steering wheel and shifter", (40, 128), cv2.FONT_HERSHEY_SIMPLEX, 0.66, (244, 244, 244), 2, cv2.LINE_AA)
+            cv2.putText(game, "Use both hands to steer. Move right hand to the shifter.", (40, 164), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (236, 236, 236), 2, cv2.LINE_AA)
+            cv2.putText(game, "Press Q to quit", (40, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (234, 234, 234), 2, cv2.LINE_AA)
+
+            cv2.imshow(WINDOW_NAME, game)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+
+    finally:
+        hands.close()
+        cap.release()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
